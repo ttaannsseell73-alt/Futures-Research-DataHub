@@ -20,7 +20,7 @@ from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-VERSION = "2.1.0-v5-oauth"
+VERSION = "2.2.0-v5-owner"
 MODES = ("readonly", "full", "off")
 MUTATION_GUARD = "I_UNDERSTAND_DUPLICATE_RISK"
 # poll and complete belong to the Windows bridge and are never called from here.
@@ -31,11 +31,12 @@ CLIENT = contextvars.ContextVar("client", default="unknown")
 READ_COMMANDS = frozenset({
     "status", "system_status", "capabilities", "action_list", "process_status", "motor_status",
     "docker_status", "ollama_status", "job_status", "job_tail", "list", "read", "tail",
-    "search_files", "search_text", "git_status", "git_diff", "git_log", "bank_status",
+    "search_files", "search_text", "git_status", "git_diff", "git_log", "bank_status", "terminal_status",
 })
 MUTATION_COMMANDS = frozenset({
     "action_run", "project_run", "mkdir", "write_text", "patch_text", "copy_path", "move_path",
     "trash_path", "git_commit", "git_restore_file", "job_stop", "stop_all_motors", "conference_run",
+    "terminal_start", "script_run", "terminal_input", "terminal_stop",
 })
 INVOKE_WAIT_SECONDS = 22  # pc-bridge maximum is 25
 READ_DEADLINE_SECONDS = 45.0
@@ -242,6 +243,10 @@ VALIDATORS: dict[str, Callable[[str, Any], Any]] = {
     "task": _text(12000, empty=False),
     "workspace": _text(128, empty=False),
     "rounds": _int(1, 3),
+    "command": _text(32000, empty=False),
+    "shell": _text(16, empty=False),
+    "timeout_s": _int(1, 604800),
+    "text": _text(64000),
 }
 
 
@@ -698,6 +703,42 @@ def register_tools(mcp: MCPServer, gw: Gateway) -> None:
         """MUTATION. Stop registered motor markers only."""
         return await gw.mutate("stop_all_motors", "stop_all_motors", device, {"request_id": request_id},
                                require=("request_id",))
+
+    @ro
+    async def terminal_status(job_id: str, device: Device = "main") -> dict[str, Any]:
+        """Status and receipt of an owner terminal/script session (job_id from terminal_start/script_run)."""
+        return await gw.read("terminal_status", "terminal_status", device, {"job_id": job_id}, require=("job_id",))
+
+    @mut
+    async def terminal_start(project: str, command: str, request_id: str, shell: str = "powershell",
+                             relative_path: str = ".", timeout_s: int = 86400, device: Device = "main") -> dict[str, Any]:
+        """MUTATION. Owner terminal: run a command (powershell|cmd|python|node) in a project folder as a background job. Read output with job_tail."""
+        return await gw.mutate("terminal_start", "terminal_start", device,
+                               {"project": project, "command": command, "shell": shell, "relative_path": relative_path,
+                                "timeout_s": timeout_s, "request_id": request_id},
+                               require=("project", "command", "request_id"))
+
+    @mut
+    async def script_run(project: str, script: str, request_id: str, runtime: str = "python", args: list[str] | None = None,
+                         relative_path: str = ".", timeout_s: int = 86400, device: Device = "main") -> dict[str, Any]:
+        """MUTATION. Owner script run: a .py/.js/.ps1 file inside a project, as a background job. Read output with job_tail."""
+        return await gw.mutate("script_run", "script_run", device,
+                               {"project": project, "script": script, "runtime": runtime, "args": args or [],
+                                "relative_path": relative_path, "timeout_s": timeout_s, "request_id": request_id},
+                               require=("project", "script", "request_id"))
+
+    @mut
+    async def terminal_input(job_id: str, text: str, request_id: str, device: Device = "main") -> dict[str, Any]:
+        """MUTATION. Send a line of input to a running owner terminal session."""
+        return await gw.mutate("terminal_input", "terminal_input", device,
+                               {"job_id": job_id, "text": text, "request_id": request_id},
+                               require=("job_id", "request_id"))
+
+    @mut
+    async def terminal_stop(job_id: str, request_id: str, device: Device = "main") -> dict[str, Any]:
+        """MUTATION. Stop an owner terminal/script session."""
+        return await gw.mutate("terminal_stop", "terminal_stop", device, {"job_id": job_id, "request_id": request_id},
+                               require=("job_id", "request_id"))
 
     @mut
     async def conference_run(task: str, workspace: str, request_id: str, rounds: int = 2, device: Device = "main") -> dict[str, Any]:

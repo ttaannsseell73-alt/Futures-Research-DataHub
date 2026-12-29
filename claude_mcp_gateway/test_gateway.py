@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import unittest
+import uuid
 
 import httpx
 from starlette.responses import JSONResponse
@@ -25,6 +26,7 @@ HEAD = "b" * 40
 MUTATION_TOOLS = {
     "action_run", "project_run", "mkdir", "write_text", "patch_text", "copy_path", "move_path",
     "trash_path", "git_commit", "git_restore_file", "job_stop", "stop_all_motors", "conference_run",
+    "terminal_start", "script_run", "terminal_input", "terminal_stop",
 }
 DONE = {"completed": True, "command_id": "cmd-1", "result": {"ok": True}}
 
@@ -339,14 +341,14 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         _, gw, _ = make(lambda request, n: httpx.Response(200, json=DONE))
         self.assertEqual(gw.cfg.mode, "readonly")
         self.assertFalse(MUTATION_TOOLS & set(gw.tools))
-        self.assertEqual(len(gw.tools), 21)
+        self.assertEqual(len(gw.tools), 22)
         self.assertIn("command_result", gw.tools)
 
     async def test_full_with_guard_includes_mutation_tools(self):
         _, gw, _ = make(lambda request, n: httpx.Response(200, json=DONE), **FULL)
         self.assertEqual(gw.cfg.mode, "full")
         self.assertTrue(MUTATION_TOOLS <= set(gw.tools))
-        self.assertEqual(len(gw.tools), 34)
+        self.assertEqual(len(gw.tools), 39)
 
     async def test_full_without_guard_fails_closed_to_readonly(self):
         for guard in ({}, {"MUTATION_GUARD": "yes"}, {"MUTATION_GUARD": ""}):
@@ -423,3 +425,15 @@ class McpSmokeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnerToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_start_enqueues_payload(self):
+        _, gw, calls = make(lambda request, n: httpx.Response(200, json={"command_id": "cmd-9"}), **FULL)
+        out = await gw.tools["terminal_start"](project="workspace", command="echo hi", request_id=str(uuid.uuid4()), device="casper")
+        self.assertEqual(out["status"], "queued")
+        body = json.loads(calls[0].content)
+        self.assertEqual(body["command_type"], "terminal_start")
+        self.assertEqual(body["target_device"], "CASPER")
+        self.assertEqual(body["payload"]["command"], "echo hi")
+        self.assertEqual(body["payload"]["shell"], "powershell")
