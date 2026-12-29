@@ -103,7 +103,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
     async def test_healthz_is_open_and_reveals_no_secrets(self):
         status, payload = await asgi(self.app(), "/healthz", method="GET")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(payload), {"ok": True, "version": "1.1.0", "mode": "readonly", "upstream_configured": True})
+        self.assertEqual(json.loads(payload), {"ok": True, "version": server.VERSION, "mode": "readonly", "upstream_configured": True, "upstream": "v4_supabase"})
         for secret in (TOKEN, ANON, SECRET):
             self.assertNotIn(secret.encode(), payload)
 
@@ -383,7 +383,7 @@ class AuditTests(unittest.IsolatedAsyncioTestCase):
                                            "args_sha256", "command_id", "outcome", "latency_ms"})
         self.assertEqual((records[0]["tool"], records[0]["device"], records[0]["outcome"], records[0]["command_id"]),
                          ("write_text", "main", "queued", "cmd-7"))
-        self.assertEqual((records[0]["client"], records[0]["mode"]), ("claude", "full"))
+        self.assertEqual((records[0]["client"], records[0]["mode"]), ("unknown", "full"))
         self.assertEqual(len(records[0]["args_sha256"]), 64)
         self.assertEqual((records[1]["tool"], records[1]["device"]), ("pc_status", "second"))
         for marker in (TOKEN, ANON, SECRET, "PROJECT-MARKER", "PATH-MARKER", "CONTENT-MARKER", "RESULT-BODY-MARKER", "Bearer"):

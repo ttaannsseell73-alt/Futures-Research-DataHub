@@ -1,4 +1,5 @@
-"""CLAUDE-MCP-GATEWAY: Claude custom connector -> pc-bridge v3 (Supabase Edge) -> TANSEL V4 queue."""
+"""CLAUDE-MCP-GATEWAY: MCP clients (Claude, ChatGPT, Gemini) -> V5 WebSocket hub (or V4 pc-bridge on Supabase) -> Windows bridge."""
+import contextvars
 import asyncio
 import hashlib
 import hmac
@@ -13,16 +14,19 @@ from typing import Any, Awaitable, Callable, Literal, Mapping
 from urllib.parse import parse_qsl
 
 import httpx
+from hub import Hub, parse_agent_tokens
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
-VERSION = "1.1.0"
+VERSION = "2.0.0-v5"
 MODES = ("readonly", "full", "off")
 MUTATION_GUARD = "I_UNDERSTAND_DUPLICATE_RISK"
 # poll and complete belong to the Windows bridge and are never called from here.
 ALLOWED_ACTIONS = frozenset({"health", "enqueue", "result", "invoke"})
 SECOND_PC = "SECOND-PC"
+DEVICE_TARGETS = {"main": None, "second": SECOND_PC, "casper": "CASPER"}
+CLIENT = contextvars.ContextVar("client", default="unknown")
 READ_COMMANDS = frozenset({
     "status", "system_status", "capabilities", "action_list", "process_status", "motor_status",
     "docker_status", "ollama_status", "job_status", "job_tail", "list", "read", "tail",
@@ -47,7 +51,7 @@ CREDENTIAL_QUERY_KEYS = frozenset({
     "token", "access_token", "authorization", "auth", "bearer", "apikey", "api_key", "key", "secret",
 })
 COMMAND_ID_RE = re.compile("[A-Za-z0-9_-]{1,128}")
-Device = Literal["main", "second"]
+Device = Literal["main", "second", "casper"]
 
 
 class Invalid(ValueError):
@@ -68,6 +72,9 @@ class Config:
     supabase_url: str
     anon_jwt: str = field(repr=False)
     bridge_secret: str = field(repr=False)
+    hub: bool = False
+    agent_tokens: tuple = field(default=(), repr=False)
+    client_tokens: tuple = field(default=(), repr=False)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Config":
@@ -82,15 +89,37 @@ class Config:
             supabase_url=url if url.startswith("https://") else "",
             anon_jwt=(env.get("SUPABASE_ANON_JWT") or "").strip(),
             bridge_secret=(env.get("V4_BRIDGE_SECRET") or "").strip(),
+            hub=(env.get("UPSTREAM") or "").strip().lower() == "v5_hub",
+            agent_tokens=tuple(parse_agent_tokens(env.get("V5_AGENT_TOKENS", "")).items()),
+            client_tokens=tuple(_client_tokens(env)),
         )
 
     @property
     def upstream_configured(self) -> bool:
+        if self.hub:
+            return bool(self.agent_tokens)
         return bool(self.supabase_url and self.anon_jwt and self.bridge_secret)
 
     @property
     def endpoint(self) -> str:
         return self.supabase_url + "/functions/v1/pc-bridge"
+
+
+def _client_tokens(env: Mapping[str, str]):
+    """(client_name, token) pairs. CLAUDE_MCP_TOKEN is 'claude'; MCP_CLIENT_TOKENS='{"chatgpt": "...", "gemini": "..."}'."""
+    out = []
+    claude = (env.get("CLAUDE_MCP_TOKEN") or "").strip()
+    if claude:
+        out.append(("claude", claude))
+    try:
+        extra = json.loads(env.get("MCP_CLIENT_TOKENS") or "{}")
+    except ValueError:
+        extra = {}
+    if isinstance(extra, dict):
+        for name, tok in extra.items():
+            if isinstance(tok, str) and len(tok) >= 24 and str(name).isidentifier():
+                out.append((str(name), tok))
+    return out
 
 
 class TokenBucket:
@@ -228,10 +257,10 @@ def command_body(command_type: str, device: str, payload: dict[str, Any]) -> dic
     if command_type not in READ_COMMANDS and command_type not in MUTATION_COMMANDS:
         raise Invalid("unsupported command")
     body: dict[str, Any] = {"command_type": command_type, "payload": payload}
-    if device == "second":
-        body["target_device"] = SECOND_PC
-    elif device != "main":
-        raise Invalid("device must be 'main' or 'second'")
+    if device not in DEVICE_TARGETS:
+        raise Invalid("device must be 'main', 'second' or 'casper'")
+    if DEVICE_TARGETS[device]:
+        body["target_device"] = DEVICE_TARGETS[device]
     return body
 
 
@@ -319,7 +348,9 @@ class Gateway:
                  sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
                  clock: Callable[[], float] = time.monotonic):
         self.cfg = cfg
-        self.bridge = Bridge(cfg, client)
+        self.bridge = Bridge(cfg, client)  # also used for shield()
+        self.hub = Hub(dict(cfg.agent_tokens), clock) if cfg.hub else None
+        self.upstream = self.hub or self.bridge
         self.tools: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {}
         self._sleep = sleep
         self._clock = clock
@@ -333,7 +364,7 @@ class Gateway:
         print(json.dumps({
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "request_id": request_id,
-            "client": "claude",
+            "client": CLIENT.get(),
             "mode": self.cfg.mode,
             "tool": tool,
             "device": device,
@@ -348,8 +379,8 @@ class Gateway:
         request_id = str(uuid.uuid4())
         started = time.monotonic()
         try:
-            if device not in (None, "main", "second"):
-                raise Invalid("device must be 'main' or 'second'")
+            if device not in (None, *DEVICE_TARGETS):
+                raise Invalid("device must be 'main', 'second' or 'casper'")
             if not self._bucket.take():
                 out: dict[str, Any] = {"status": "rate_limited", "retry_after_seconds": 1}
             else:
@@ -358,7 +389,7 @@ class Gateway:
             out = {"status": "invalid_arguments", "error": str(exc)}
         except Exception:
             out = {"status": "error", "error": "internal_error", "retry": False}
-        self._audit(request_id, tool, device if device in ("main", "second") else None, args,
+        self._audit(request_id, tool, device if device in DEVICE_TARGETS else None, args,
                     out.get("command_id"), out.get("status"), started)
         return {**out, "request_id": request_id}
 
@@ -381,7 +412,7 @@ class Gateway:
                 break
             await self._sleep(POLL_INTERVAL_SECONDS)
             try:
-                status, data = await self.bridge.call("result", {"command_id": command_id}, read_timeout=remaining)
+                status, data = await self.upstream.call("result", {"command_id": command_id}, read_timeout=remaining)
             except UpstreamError as exc:
                 if exc.ambiguous:
                     continue  # reading a result is side-effect free
@@ -395,7 +426,7 @@ class Gateway:
 
         async def run() -> dict[str, Any]:
             try:
-                _, data = await self.bridge.call("health", {})
+                _, data = await self.upstream.call("health", {})
             except UpstreamError as exc:
                 return {"status": "error", "error": exc.code, "gateway": info}
             return {"status": "ok", "gateway": info, "upstream": self.bridge.shield(data)}
@@ -406,7 +437,7 @@ class Gateway:
             cid = validate({"command_id": command_id})["command_id"]
             async with self._read_sem:
                 try:
-                    status, data = await self.bridge.call("result", {"command_id": cid})
+                    status, data = await self.upstream.call("result", {"command_id": cid})
                 except UpstreamError as exc:
                     return {"status": "error", "error": exc.code, "command_id": cid, "retry": False}
             return self._completed(cid, data) if _done(status, data) else self._pending(cid)
@@ -422,7 +453,7 @@ class Gateway:
             async with self._read_sem:
                 deadline = self._clock() + READ_DEADLINE_SECONDS
                 try:
-                    status, data = await self.bridge.call("invoke", body)
+                    status, data = await self.upstream.call("invoke", body)
                 except UpstreamError as exc:
                     return {"status": "error", "error": exc.code}
                 cid = _cid(data)
@@ -444,7 +475,7 @@ class Gateway:
                        "message": "The command may or may not have been queued. Do not repeat it; inspect state with read-only tools first."}
             async with self._mutation_lock:
                 try:
-                    _, data = await self.bridge.call("enqueue", body)  # exactly one attempt, never retried
+                    _, data = await self.upstream.call("enqueue", body)  # exactly one attempt, never retried
                 except UpstreamError as exc:
                     if exc.ambiguous:
                         return {**unknown, "error": exc.code}
@@ -678,19 +709,36 @@ def register_tools(mcp: MCPServer, gw: Gateway) -> None:
 class GatewayASGI:
     """Outer ASGI app: /healthz, mode gate and bearer auth in front of the MCP app."""
 
-    def __init__(self, inner, cfg: Config):
+    def __init__(self, inner, cfg: Config, hub: Hub | None = None):
         self.inner = inner
         self.cfg = cfg
+        self.hub = hub
 
-    def _authorized(self, scope) -> bool:
+    async def _agent(self, scope, receive, send):
+        from starlette.websockets import WebSocket
+        ws = WebSocket(scope, receive, send)
+        device = self.hub.authenticate(scope.get("headers", [])) if self.hub else None
+        if scope.get("path") != "/agent" or device is None:
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        await self.hub.serve_agent(ws, device)
+
+    def _authorized(self, scope) -> str | None:
         values = [value for key, value in scope.get("headers", []) if key == b"authorization"]
-        if len(values) != 1 or not self.cfg.token:
-            return False
-        return hmac.compare_digest(values[0], b"Bearer " + self.cfg.token.encode("utf-8"))
+        if len(values) != 1:
+            return None
+        found = None
+        for name, tok in self.cfg.client_tokens:   # compare all, constant time each
+            if hmac.compare_digest(values[0], b"Bearer " + tok.encode("utf-8")):
+                found = name
+        return found
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
             return await self.inner(scope, receive, send)
+        if scope["type"] == "websocket":
+            return await self._agent(scope, receive, send)
         if scope["type"] != "http":
             return
 
@@ -700,7 +748,8 @@ class GatewayASGI:
         path = scope.get("path", "")
         if path == "/healthz":
             return await reply(200, {"ok": True, "version": VERSION, "mode": self.cfg.mode,
-                                     "upstream_configured": self.cfg.upstream_configured})
+                                     "upstream_configured": self.cfg.upstream_configured,
+                                     "upstream": "v5_hub" if self.cfg.hub else "v4_supabase"})
         if path != "/mcp":
             return await reply(404, {"error": "not_found"})
         if self.cfg.mode == "off":
@@ -708,8 +757,10 @@ class GatewayASGI:
         query = scope.get("query_string", b"").decode("latin-1")
         if {key.lower() for key, _ in parse_qsl(query, keep_blank_values=True)} & CREDENTIAL_QUERY_KEYS:
             return await reply(400, {"error": "query_string_credentials_rejected"})
-        if not self._authorized(scope):
+        client = self._authorized(scope)
+        if client is None:
             return await reply(401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
+        CLIENT.set(client)
         await self.inner(scope, receive, send)
 
 
@@ -727,7 +778,7 @@ def build(env: Mapping[str, str], client: httpx.AsyncClient | None = None,
         # Public hostname on Render; access is gated by the bearer token above.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    return GatewayASGI(inner, cfg), gw
+    return GatewayASGI(inner, cfg, gw.hub), gw
 
 
 app, gateway = build(os.environ)
