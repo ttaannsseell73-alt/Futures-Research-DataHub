@@ -15,11 +15,12 @@ from urllib.parse import parse_qsl
 
 import httpx
 from hub import Hub, parse_agent_tokens
+from oauth import OAuth, read_body, parse_form_or_json
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-VERSION = "2.0.0-v5"
+VERSION = "2.1.0-v5-oauth"
 MODES = ("readonly", "full", "off")
 MUTATION_GUARD = "I_UNDERSTAND_DUPLICATE_RISK"
 # poll and complete belong to the Windows bridge and are never called from here.
@@ -709,10 +710,11 @@ def register_tools(mcp: MCPServer, gw: Gateway) -> None:
 class GatewayASGI:
     """Outer ASGI app: /healthz, mode gate and bearer auth in front of the MCP app."""
 
-    def __init__(self, inner, cfg: Config, hub: Hub | None = None):
+    def __init__(self, inner, cfg: Config, hub: Hub | None = None, oauth: OAuth | None = None):
         self.inner = inner
         self.cfg = cfg
         self.hub = hub
+        self.oauth = oauth
 
     async def _agent(self, scope, receive, send):
         from starlette.websockets import WebSocket
@@ -732,7 +734,76 @@ class GatewayASGI:
         for name, tok in self.cfg.client_tokens:   # compare all, constant time each
             if hmac.compare_digest(values[0], b"Bearer " + tok.encode("utf-8")):
                 found = name
+        if found is None and self.oauth and self.oauth.enabled and values[0].startswith(b"Bearer "):
+            label = self.oauth.verify_access(values[0][7:].decode("latin-1"))
+            if label:
+                found = label + "-oauth"
         return found
+
+    async def _oauth(self, scope, receive, send, path: str) -> bool:
+        """Handle OAuth endpoints. Returns False when path is not an OAuth path."""
+        oa = self.oauth
+        method = scope.get("method", "GET")
+        cors = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, content-type, mcp-protocol-version",
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Cache-Control": "no-store"}
+        paths = ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+                 "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
+                 "/.well-known/openid-configuration", "/register", "/authorize", "/token")
+        if path not in paths:
+            return False
+
+        async def j(status, body):
+            await JSONResponse(body, status_code=status, headers=cors)(scope, receive, send)
+
+        if not (oa and oa.enabled) or self.cfg.mode == "off":
+            await j(404, {"error": "oauth_disabled"})
+            return True
+        if method == "OPTIONS":
+            await j(200, {})
+            return True
+        if path.startswith("/.well-known/oauth-protected-resource"):
+            await j(200, oa.protected_resource(scope))
+            return True
+        if path.startswith("/.well-known/"):
+            await j(200, oa.server_metadata(scope))
+            return True
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        if path == "/authorize" and method == "GET":
+            q = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True))
+            client, err = oa.check_authorize(q)
+            if not client:
+                await HTMLResponse(f"<p>{err}</p>", status_code=400)(scope, receive, send)
+            else:
+                await HTMLResponse(oa.page(q, client), headers={"Cache-Control": "no-store",
+                                   "X-Frame-Options": "DENY"})(scope, receive, send)
+            return True
+        if method != "POST":
+            await j(405, {"error": "method_not_allowed"})
+            return True
+        try:
+            form = parse_form_or_json(await read_body(receive), headers.get("content-type", ""))
+        except ValueError:
+            await j(400, {"error": "invalid_request"})
+            return True
+        form = {str(k): str(v) for k, v in form.items()} if path != "/register" else form
+        if path == "/register":
+            status, body = oa.register(form)
+            await j(status, body)
+        elif path == "/authorize":
+            url, err = oa.approve(form)
+            if url:
+                await RedirectResponse(url, status_code=302)(scope, receive, send)
+            else:
+                client, _ = oa.check_authorize(form)
+                if client:
+                    await HTMLResponse(oa.page(form, client, err), status_code=400,
+                                       headers={"Cache-Control": "no-store"})(scope, receive, send)
+                else:
+                    await HTMLResponse(f"<p>{err}</p>", status_code=400)(scope, receive, send)
+        else:
+            status, body = oa.token(form)
+            await j(status, body)
+        return True
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -749,7 +820,10 @@ class GatewayASGI:
         if path == "/healthz":
             return await reply(200, {"ok": True, "version": VERSION, "mode": self.cfg.mode,
                                      "upstream_configured": self.cfg.upstream_configured,
-                                     "upstream": "v5_hub" if self.cfg.hub else "v4_supabase"})
+                                     "upstream": "v5_hub" if self.cfg.hub else "v4_supabase",
+                                     "oauth": bool(self.oauth and self.oauth.enabled)})
+        if await self._oauth(scope, receive, send, path):
+            return
         if path != "/mcp":
             return await reply(404, {"error": "not_found"})
         if self.cfg.mode == "off":
@@ -759,7 +833,10 @@ class GatewayASGI:
             return await reply(400, {"error": "query_string_credentials_rejected"})
         client = self._authorized(scope)
         if client is None:
-            return await reply(401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
+            challenge = "Bearer"
+            if self.oauth and self.oauth.enabled:
+                challenge = f'Bearer resource_metadata="{self.oauth.resource_metadata_url(scope)}"'
+            return await reply(401, {"error": "unauthorized"}, {"WWW-Authenticate": challenge})
         CLIENT.set(client)
         await self.inner(scope, receive, send)
 
@@ -778,7 +855,8 @@ def build(env: Mapping[str, str], client: httpx.AsyncClient | None = None,
         # Public hostname on Render; access is gated by the bearer token above.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    return GatewayASGI(inner, cfg, gw.hub), gw
+    material = "|".join(sorted(f"{a}={b}" for a, b in (*cfg.agent_tokens, *cfg.client_tokens)))
+    return GatewayASGI(inner, cfg, gw.hub, OAuth(env, material)), gw
 
 
 app, gateway = build(os.environ)

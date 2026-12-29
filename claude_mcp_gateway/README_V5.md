@@ -46,3 +46,11 @@
 - Gemini'nin özel uygulaması OAuth istiyor; şimdilik sabit şifre var. Gemini'de özellik açılınca OAuth eklenecek.
 - Komut tablosu gateway belleğinde: Render yeniden başlarsa beklemedeki sonuçlar kaybolur (komutlar ikinci kez çalışmaz).
 - Render'ın 750 saati `futures-datahub-api` ile paylaşılıyor; datahub sürekli açıksa saat yetmez.
+
+## OAuth (Claude / ChatGPT / Gemini bağlayıcı ekranları için)
+- Bağlayıcı ekranları sabit şifre kabul etmediği için gateway tek kullanıcılı OAuth 2.1 sunar: PKCE (S256), dinamik istemci kaydı (`/register`), `/authorize`, `/token`, `/.well-known/...`.
+- Onayı yalnızca sahibi verir: `/authorize` sayfası `OAUTH_OWNER_PASSWORD` sorar (en az 12 karakter). 10 dakikada 5 hatalı denemeden sonra kilitlenir.
+- Veritabanı yok: istemci kimliği, kod ve tokenlar HMAC ile imzalı. İmza anahtarı `OAUTH_SIGNING_KEY` (yoksa mevcut ajan/istemci şifrelerinden türetilir). Anahtar değişirse bütün OAuth tokenları geçersiz olur (iptal yöntemi).
+- Erişim tokenı 1 saat, yenileme tokenı 90 gün. Eski sabit şifreler de çalışmaya devam eder.
+- `OAUTH_OWNER_PASSWORD` tanımlı değilse OAuth kapalıdır, davranış eskisi gibidir.
+- Bağlayıcı adresi: `https://<servis>.onrender.com/mcp`

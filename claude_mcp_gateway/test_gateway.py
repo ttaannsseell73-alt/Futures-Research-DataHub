@@ -103,7 +103,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
     async def test_healthz_is_open_and_reveals_no_secrets(self):
         status, payload = await asgi(self.app(), "/healthz", method="GET")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(payload), {"ok": True, "version": server.VERSION, "mode": "readonly", "upstream_configured": True, "upstream": "v4_supabase"})
+        self.assertEqual(json.loads(payload), {"ok": True, "version": server.VERSION, "mode": "readonly", "upstream_configured": True, "upstream": "v4_supabase", "oauth": False})
         for secret in (TOKEN, ANON, SECRET):
             self.assertNotIn(secret.encode(), payload)
 
